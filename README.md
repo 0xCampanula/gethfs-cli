@@ -42,53 +42,12 @@ npx gethfs-cli upload --file <directory|file> --address <address> --privateKey <
  <br/>
 
 
-## 支持的区块链
-短链名以 [chainlist.wtf](https://chainlist.wtf/) 为准；chainlist 中以大写字母开头的条目在此统一转为小写（`Fuji` -> `fuji`，`PentagonChain` -> `pentagonchain`）。
-| 区块链名称                 | 短链名 / 链 ID                |
-|----------------------------|-------------------------------|
-| Ethereum Mainnet           | eth / 1                       | 
-| OP Mainnet                 | oeth / 10                     | 
-| BNB Smart Chain            | bnb / 56                      | 
-| BNB Smart Chain Testnet    | bnbt / 97                     | 
-| Gnosis                     | gno / 100                     | 
-| Polygon Mainnet            | pol / 137                     | 
-| Manta Pacific Mainnet      | manta / 169                   | 
-| Lens                       | lens / 232                    | 
-| zkSync Mainnet             | zksync / 324                  | 
-| AppChain                   | appchain / 466                | 
-| World Chain                | wc / 480                      | 
-| River                      | river / 550                   | 
-| Conflux eSpace             | cfx / 1030                    | 
-| Metis Andromeda Mainnet    | metis-andromeda / 1088        | 
-| PlayBlock                  | playblock / 1829              | 
-| Soneium                    | soneium / 1868                | 
-| Whitechain                 | wch / 1875                    | 
-| Ronin Mainnet              | ron / 2020                    | 
-| Pentagon Chain             | pentagonchain / 3344          | 
-| Funki                      | funki / 33979                 | 
-| ADI Chain                  | adi / 36900                   | 
-| Arbitrum One               | arb1 / 42161                  | 
-| Avalanche Fuji Testnet     | fuji / 43113                  | 
-| Avalanche C-Chain          | avax / 43114                  | 
-| MegaETH Mainnet            | megaeth / 4326                | 
-| Mantle                     | mantle / 5000                 | 
-| Base                       | base / 8453                   | 
-| Linea                      | linea / 59144                 | 
-| Pepe Unchained V2          | pepuv2 / 97741                | 
-| QuarkChain L2 Mainnet      | qkc-l2 / 100011               |
-| Facet                      | facet / 1027303               |
-| Sepolia Testnet            | sep / 11155111                | 
-| Taiko                      | tko-mainnet / 167000          | 
-| Lightlink Phoenix Mainnet  | lightlink_phoenix / 1890      | 
-| Xai Mainnet                | xai / 660279                  | 
- 
-
 ## 使用
 ### 列出支持的区块链
 ```
 gethfs-cli chainlist
 ```
-以表格形式输出支持的区块链名称、短链名与链 ID。
+以表格形式输出支持的区块链名称、短链名与链 ID。短链名以 [chainlist.wtf](https://chainlist.wtf/) 为准。
 
 ### 支持 EIP-3770 地址
 ```
@@ -140,7 +99,7 @@ gethfs-cli register --privateKey 0x32... --address 0x1825...2388 --domain sub.ab
 
 ### 上传文件
 通过 calldata 上传文件。<br/>
-使用 `--estimate` 时，会同时估算 gas 成本与上传时间。单个文件的估算时间（秒）为 `(floor(文件大小 / calldata 分块大小) + 1) × 区块时间`；目录的估算结果为所有文件之和。区块时间为 35 条内置网络的硬编码近似值，实际耗时受网络状况影响。<br/>
+使用 `--estimate` 时，会同时估算 gas 成本与上传时间。单个文件的估算时间（秒）为 `(floor(文件大小 / calldata 分块大小) + 1) × 区块时间`；目录的估算结果为所有文件之和。区块时间为内置网络的硬编码近似值，实际耗时受网络状况影响。<br/>
 如果希望用域名代替 FlatDirectory 地址，需要先用 `register` 把域名指向该 FlatDirectory 地址。详见[这里](https://docs.web3url.io/tutorials-on-ethstorage-early-testnet/bind-domain-names-to-your-flatdirectory)。
 ```
 gethfs-cli upload --file <file|directory> --address <address> --privateKey <private-key> --chainId [chain-id] --rpc [rpc] --fee [max-fee-per-gas-in-wei] --priorityFee [max-priority-fee-per-gas-in-wei] --gasPrice [gas-price-in-wei] --estimate [estimate-gas] --threadPoolSize [thread-pool-size]
