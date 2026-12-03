@@ -97,7 +97,7 @@ class Uploader {
                         totalFileCount++;
                         totalStorageCost += cost.storageCost;
                         totalGasCost += cost.gasCost;
-                        spin.text = `Estimating cost progress: ${Math.ceil(totalFileCount / files.length * 100)}%`;
+                        spin.text = `成本估算进度：${Math.ceil(totalFileCount / files.length * 100)}%`;
                     },
                     error: (error) => { reject(error) },
                     complete: () => {
@@ -109,6 +109,15 @@ class Uploader {
                     }
                 });
         });
+    }
+
+    estimateUploadTime(path, blockTimeSeconds) {
+        const chunkDataSize = toChunkSizeBytes(this.#chunkSizeKB);
+        const files = recursiveFiles(path, '');
+        const transactionCount = files.reduce((count, file) => {
+            return count + Math.floor(file.size / chunkDataSize) + 1;
+        }, 0);
+        return transactionCount * blockTimeSeconds;
     }
 
     async #estimate(fileInfo, gasFee) {
@@ -169,9 +178,9 @@ class Uploader {
                     indexArr.push(i);
                 }
                 if (isChange) {
-                    Logger.log(`FlatDirectory: Chunks ${indexArr.join(',')} have been uploaded for ${name}.`);
+                    Logger.log(`FlatDirectory：${name} 的 chunk ${indexArr.join(',')} 已上传。`);
                 } else {
-                    Logger.log(`FlatDirectory: Chunks ${indexArr.join(',')} have not been changed for ${name}.`);
+                    Logger.log(`FlatDirectory：${name} 的 chunk ${indexArr.join(',')} 未发生变化。`);
                 }
                 currentSuccessIndex = progress;
                 totalChunkCount = count;
@@ -186,7 +195,7 @@ class Uploader {
                 totalCost = cost;
                 const skipped = totalChunkCount - chunks;
                 if (skipped > 0 && currentSuccessIndex === totalChunkCount - 1) {
-                    Logger.log(`FlatDirectory: ${skipped}/${totalChunkCount} chunks of ${name} already exist on-chain, skipped.`);
+                    Logger.log(`FlatDirectory：${name} 的 ${skipped}/${totalChunkCount} 个 chunk 已存在于链上，已跳过。`);
                 }
             }
         };

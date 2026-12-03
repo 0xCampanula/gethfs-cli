@@ -7,19 +7,22 @@ const successColor = color.green.bold;
 class Logger {
 
     static error(message) {
-        console.error(errorColor(`❌  ERROR:     ${message}`));
+        // Any reported error means the command did not fully succeed; surface it
+        // to the shell so CI and scripts do not treat the run as successful.
+        process.exitCode = 1;
+        console.error(errorColor(`❌  错误：      ${message}`));
     }
 
     static warning(message) {
-        console.warn(warningColor(`⚠️ WARNING:   ${message}`));
+        console.warn(warningColor(`⚠️ 警告：      ${message}`));
     }
 
     static info(message) {
-        console.info(infoColor(`ℹ️ INFO:      ${message}`));
+        console.info(infoColor(`ℹ️ 提示：      ${message}`));
     }
 
     static success(message) {
-        console.log(successColor(`✅  FINISH:    ${message}`));
+        console.log(successColor(`✅  完成：      ${message}`));
     }
 
     static log(message) {

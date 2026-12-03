@@ -1,4 +1,5 @@
 const fs = require("fs");
+const path = require("path");
 const {ethers} = require("ethers");
 const {
     NETWORK_MAPPING,
@@ -27,13 +28,27 @@ async function getChainIdByRpc(rpc) {
         return;
     }
     const provider = new ethers.JsonRpcProvider(rpc);
-    const network = await provider.getNetwork();
-    return Number(network.chainId);
+    try {
+        const network = await provider.getNetwork();
+        return Number(network.chainId);
+    } catch (e) {
+        // An unreachable/misconfigured RPC must not surface as an unhandled rejection.
+        Logger.error(`无法从 RPC ${rpc} 获取 chainId：${e.shortMessage || e.message || e}`);
+        Logger.error("请检查 RPC 地址，并确认节点可访问。");
+        return;
+    } finally {
+        // The provider is throwaway: release it so a dead node cannot keep the CLI alive.
+        provider.destroy();
+    }
 }
 
 // return address or eip3770 address
 async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) {
     // get web handler address, domain is address, xxx.ens, xxx.w3q
+
+    // Whether the network was explicitly chosen by the user, or falls back to defaults.
+    const isChainIdProvided = chainId !== undefined && chainId !== null && chainId !== '';
+    const isRpcProvided = rpc !== undefined && rpc !== null && rpc !== '';
 
     // get chain id by short name
     let snChainId;
@@ -42,7 +57,7 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
     if (domains.length > 1) {
         snChainId = NETWORK_MAPPING[domains[0]];
         if (!snChainId) {
-            Logger.error(`Invalid shortName: ${domains[0]} not found in network mapping.`);
+            Logger.error(`短链名无效：${domains[0]} 不在网络映射表中。`);
             return;
         }
         address = domains[1];
@@ -57,16 +72,16 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
     if (chainId) {
         chainId = Number(chainId);
         if (snChainId && chainId !== snChainId) {
-            Logger.error(`Conflict: Provided chainId (${chainId}) and shortName chainId (${snChainId}) do not match.`);
+            Logger.error(`冲突：传入的 chainId（${chainId}）与短链名对应的 chainId（${snChainId}）不一致。`);
             return;
         }
         if (rpcChainId && chainId !== rpcChainId) {
-            Logger.error(`Conflict: Provided chainId (${chainId}) and RPC chainId (${rpcChainId}) do not match.`);
+            Logger.error(`冲突：传入的 chainId（${chainId}）与 RPC 返回的 chainId（${rpcChainId}）不一致。`);
             return;
         }
     } else if (snChainId) {
         if (rpcChainId && snChainId !== rpcChainId) {
-            Logger.error(`Conflict: shortName chainId (${snChainId}) and RPC chainId (${rpcChainId}) do not match.`);
+            Logger.error(`冲突：短链名对应的 chainId（${snChainId}）与 RPC 返回的 chainId（${rpcChainId}）不一致。`);
             return;
         }
         chainId = snChainId;
@@ -79,16 +94,16 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
     // get rpc
     let providerUrl = rpc || PROVIDER_URLS[chainId];
     if (!providerUrl) {
-        Logger.error(`No RPC found for chainId ${chainId}. Please provide a valid RPC.`);
+        Logger.error(`chainId ${chainId} 没有可用的 RPC，请提供有效的 RPC 地址。`);
         return;
     }
 
     // address
     const ethAddrReg = /^0x[0-9a-fA-F]{40}$/;
     if (ethAddrReg.test(address)) {
-        Logger.info(`Provider URL: ${providerUrl}`);
-        Logger.info(`Chain ID: ${chainId}`);
-        Logger.info(`Address: ${address}`);
+        Logger.info(`RPC 地址：${providerUrl}`);
+        Logger.info(`chainId：${chainId}`);
+        Logger.info(`合约地址：${address}`);
         if (isBr) Logger.log('');
         return { providerUrl, chainId, address };
     }
@@ -96,7 +111,7 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
     // .eth domain
     let nameServiceContract = NS_ADDRESS[chainId];
     if (!nameServiceContract) {
-        Logger.error(`Name Service not supported for domain ${domain}.`);
+        Logger.error(`域名 ${domain} 不支持 Name Service。`);
         return;
     }
     let webHandler;
@@ -108,43 +123,54 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
         const resolverContract = new ethers.Contract(resolver, ResolverAbi, provider);
         webHandler = await resolverContract.text(nameHash, "contentcontract");
     } catch (e) {
-        Logger.error(`Unable to resolve domain ${domain}.`);
+        Logger.error(`无法解析域名 ${domain}。`);
         return;
     }
 
     // address
     if (ethAddrReg.test(webHandler)) {
-        Logger.info(`Provider URL: ${providerUrl}`);
-        Logger.info(`Chain ID: ${chainId}`);
-        Logger.info(`Address: ${webHandler}`);
+        Logger.info(`RPC 地址：${providerUrl}`);
+        Logger.info(`chainId：${chainId}`);
+        Logger.info(`合约地址：${webHandler}`);
         if (isBr) Logger.log('');
         return { providerUrl, chainId, address: webHandler };
     }
 
-    //  short name, eg: qkc-l2:0x111.1111
+    //  short name, eg: qkc:0x111.1111
     const short = webHandler.split(":");
     let shortAdd, shortName;
     if (short.length > 1) {
         shortName = short[0];
         shortAdd = short[1];
         if (!ethAddrReg.test(shortAdd)) {
-            Logger.error(`Invalid Ethereum address: ${shortAdd}`);
+            Logger.error(`Ethereum 地址无效：${shortAdd}`);
             return;
         }
         const newChainId = NETWORK_MAPPING[shortName];
         if (!newChainId) {
-            Logger.error(`Unknown network: ${shortName}`);
+            Logger.error(`未知网络：${shortName}`);
             return;
         }
 
-        providerUrl = chainId === newChainId ? providerUrl : PROVIDER_URLS[newChainId];
-        if (!providerUrl) {
-            Logger.error(`No RPC found for chainId ${chainId}. Please provide a valid RPC.`);
-            return;
+        // A short-name record points to another chain: only switch implicitly when the
+        // user did not pin the network, otherwise the two choices conflict.
+        if (chainId !== newChainId) {
+            if (isChainIdProvided || isRpcProvided) {
+                const provided = [];
+                if (isChainIdProvided) provided.push(`--chainId ${chainId}`);
+                if (isRpcProvided) provided.push(`--rpc ${rpc}`);
+                Logger.error(`冲突：${domain} 的 contentcontract 记录指向 chainId ${newChainId}（短链名：${shortName}），与传入的 ${provided.join(' 和 ')} 不一致。请提供与之匹配的 --rpc/--chainId。`);
+                return;
+            }
+            providerUrl = PROVIDER_URLS[newChainId];
+            if (!providerUrl) {
+                Logger.error(`chainId ${newChainId} 没有可用的 RPC，请提供有效的 RPC 地址。`);
+                return;
+            }
         }
-        Logger.info(`Provider URL: ${providerUrl}`);
-        Logger.info(`Chain ID: ${newChainId}`);
-        Logger.info(`Address: ${shortAdd}`);
+        Logger.info(`RPC 地址：${providerUrl}`);
+        Logger.info(`chainId：${newChainId}`);
+        Logger.info(`合约地址：${shortAdd}`);
         if (isBr) Logger.log('');
         return {
             providerUrl: providerUrl,
@@ -152,28 +178,55 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
             address: shortAdd
         };
     }
-    Logger.error(`Invalid web handler format: ${webHandler}.`);
+    Logger.error(`contentcontract 记录格式无效：${webHandler}。`);
 }
 
-function recursiveFiles(path, basePath) {
+function recursiveFiles(dir, basePath) {
     let filePools = [];
-    const fileStat = fs.statSync(path);
+    const fileStat = fs.statSync(dir);
     if (fileStat.isFile()) {
-        filePools.push({path: path, name: path.substring(path.lastIndexOf("/") + 1), size: fileStat.size});
+        filePools.push({path: dir, name: path.basename(dir), size: fileStat.size});
         return filePools;
     }
 
-    const files = fs.readdirSync(path);
+    const files = fs.readdirSync(dir);
     for (let file of files) {
-        const fileStat = fs.statSync(`${path}/${file}`);
+        const filePath = path.join(dir, file);
+        const fileStat = fs.statSync(filePath);
         if (fileStat.isDirectory()) {
-            const pools = recursiveFiles(`${path}/${file}`, `${basePath}${file}/`);
+            const pools = recursiveFiles(filePath, `${basePath}${file}/`);
             filePools = filePools.concat(pools);
         } else {
-            filePools.push({path: `${path}/${file}`, name: `${basePath}${file}`, size: fileStat.size});
+            filePools.push({path: filePath, name: `${basePath}${file}`, size: fileStat.size});
         }
     }
     return filePools;
+}
+
+function formatDuration(seconds) {
+    let remainingMs = Math.round(seconds * 1000);
+    if (remainingMs < 1000) {
+        return `${remainingMs} 毫秒`;
+    }
+
+    const parts = [];
+    const units = [
+        ['天', 86400000],
+        ['小时', 3600000],
+        ['分钟', 60000],
+    ];
+    for (const [name, unitMs] of units) {
+        const value = Math.floor(remainingMs / unitMs);
+        if (value > 0) {
+            parts.push(`${value} ${name}`);
+            remainingMs -= value * unitMs;
+        }
+    }
+    if (remainingMs > 0 || parts.length === 0) {
+        const value = remainingMs / 1000;
+        parts.push(`${value} 秒`);
+    }
+    return parts.join(' ');
 }
 
 const createSDK = async (rpc, privateKey, address, ethStorageRpc) => {
@@ -192,13 +245,13 @@ const createSDK = async (rpc, privateKey, address, ethStorageRpc) => {
             }
 
             Logger.error(
-                `Failed to initialize SDK: The contract version (${contractVersion}) is not supported.\n` +
-                `Please either:\n` +
-                `  1) Deploy a new compatible contract, or\n` +
-                `  2) Use ${cliSuggestion} to interact with this contract.`
+                `初始化 SDK 失败：不支持该合约版本（${contractVersion}）。\n` +
+                `请选择以下任一方式：\n` +
+                `  1) 部署一个新的兼容合约；\n` +
+                `  2) 改用 ${cliSuggestion} 与该合约交互。`
             );
         } else {
-            Logger.error(`SDK initialization failed. Please check parameters/network. info=${e.message}`);
+            Logger.error(`SDK 初始化失败，请检查参数与网络。详情：${e.message}`);
         }
         return null;
     }
@@ -209,5 +262,6 @@ module.exports = {
     getChainIdByRpc,
     getWebHandler,
     recursiveFiles,
+    formatDuration,
     createSDK
 }
