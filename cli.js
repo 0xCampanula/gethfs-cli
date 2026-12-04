@@ -45,22 +45,22 @@ program
     .option('-p, --privateKey [privateKey]', '私钥')
     .option('--address [address]', 'FlatDirectory 合约地址')
     .option('-f, --file [file]', '上传文件路径/名称')
-    .option('--domain [domain]', 'ENS 域名全称，如 abc.eth（支持子域名 sub.abc.eth）')
     .option('--chainId [chainId]', '链 ID')
     .option('--rpc [rpc]', '节点 RPC 地址')
     .option('--threadPoolSize [threadPoolSize]', '线程池大小（用于估算与数据拉取并发，分块交易始终逐笔发送）')
     .option('-e, --estimate [estimate]', '估算 Gas 成本与上传时间')
-    .option('--fee <fee>', '自定义上传交易每单位 gas 最高费用，单位 wei（EIP-1559）。默认：节点 base fee × 1.1 + 优先费')
-    .option('--priorityFee <priorityFee>', '自定义上传交易每单位 gas 最高优先费，单位 wei（EIP-1559）。默认：各链静态最低优先费（Manta Pacific 2000 wei，其他及未配置链 100 wei）')
+    .option('--fee <fee>', '自定义上传交易每单位 gas 最高费用，单位 wei（EIP-1559）。默认：节点 base fee × 1.2 + 优先费')
+    .option('--priorityFee <priorityFee>', '自定义上传交易每单位 gas 最高优先费，单位 wei（EIP-1559）。默认：各链静态最低优先费（Manta Pacific 2000 wei，其他及未配置链 125 wei）')
     .option('--gasPrice <gasPrice>', '自定义 gas 价格，单位 wei（适用于无 EIP-1559 的 legacy 链，如 BNB Chain）')
+    .option('--gasIncrease <gasIncrease>', 'base fee 倍数，百分比整数（120 表示 1.2 倍）。默认：120，取值需不小于 100')
     .option('-s, --size [size]', `每个 calldata 分块的数据大小，单位 KB（仅 calldata 上传）。默认：${DEFAULT_MAX_CHUNK_SIZE_KB}`)
     .option('--maxChunks [maxChunks]', `单次请求最大分块数。默认：${MAX_CHUNKS}`);
 
 program
     .command('chainlist')
     .description('以表格列出支持的区块链名称、短链名与链 ID')
-    .action(function () {
-        chainlist();
+    .action(async function () {
+        return chainlist();
     });
 
 program
@@ -69,9 +69,9 @@ program
     .option('-p, --privateKey <privateKey>', '私钥')
     .option('--chainId [chainId]', '链 ID')
     .option('--rpc [rpc]', '节点 RPC 地址')
-    .action(function () {
+    .action(async function () {
         const opts = {...program.opts(), ...this.opts()};
-        create(opts.privateKey, opts.chainId, opts.rpc);
+        return await create(opts.privateKey, opts.chainId, opts.rpc);
     });
 
 program
@@ -85,9 +85,10 @@ program
     .option('--fee <fee>', '自定义注册交易每单位 gas 最高费用，单位 wei（EIP-1559）')
     .option('--priorityFee <priorityFee>', '自定义注册交易每单位 gas 最高优先费，单位 wei（EIP-1559）')
     .option('--gasPrice <gasPrice>', '自定义 gas 价格，单位 wei（适用于无 EIP-1559 的 legacy 链）')
-    .action(function () {
+    .option('--gasIncrease <gasIncrease>', 'base fee 倍数，百分比整数（120 表示 1.2 倍）。默认：120，取值需不小于 100')
+    .action(async function () {
         const opts = {...program.opts(), ...this.opts()};
-        register(opts.privateKey, opts.address, opts.domain, opts.chainId, opts.rpc, opts.fee, opts.priorityFee, opts.gasPrice);
+        return await register(opts.privateKey, opts.address, opts.domain, opts.chainId, opts.rpc, opts.fee, opts.priorityFee, opts.gasPrice, opts.gasIncrease);
     });
 
 program
@@ -98,9 +99,9 @@ program
     .option('-f, --file <file>', '文件名称')
     .option('--chainId [chainId]', '链 ID')
     .option('--rpc [rpc]', '节点 RPC 地址')
-    .action(function () {
+    .action(async function () {
         const opts = {...program.opts(), ...this.opts()};
-        setDefault(opts.privateKey, opts.address, opts.file, opts.rpc, opts.chainId);
+        return await setDefault(opts.privateKey, opts.address, opts.file, opts.rpc, opts.chainId);
     });
 
 program
@@ -111,9 +112,9 @@ program
     .option('-f, --file <file>', '文件名称')
     .option('--chainId [chainId]', '链 ID')
     .option('--rpc [rpc]', '节点 RPC 地址')
-    .action(function () {
+    .action(async function () {
         const opts = {...program.opts(), ...this.opts()};
-        remove(opts.privateKey, opts.address, opts.file, opts.rpc, opts.chainId);
+        return await remove(opts.privateKey, opts.address, opts.file, opts.rpc, opts.chainId);
     });
 
 program
@@ -123,9 +124,9 @@ program
     .option('-f, --file <file>', '文件名称')
     .option('--chainId [chainId]', '链 ID')
     .option('--rpc [rpc]', '节点 RPC 地址')
-    .action(function () {
+    .action(async function () {
         const opts = {...program.opts(), ...this.opts()};
-        download(opts.address, opts.file, opts.rpc, opts.chainId);
+        return await download(opts.address, opts.file, opts.rpc, opts.chainId);
     });
 
 program
@@ -138,18 +139,24 @@ program
     .option('--rpc [rpc]', '节点 RPC 地址')
     .option('-e, --estimate [estimate]', '估算 Gas 成本与上传时间')
     .option('--threadPoolSize [threadPoolSize]', '线程池大小（用于估算与数据拉取并发，分块交易始终逐笔发送）')
-    .option('--fee <fee>', '自定义上传交易每单位 gas 最高费用，单位 wei（EIP-1559）。默认：节点 base fee × 1.1 + 优先费')
-    .option('--priorityFee <priorityFee>', '自定义上传交易每单位 gas 最高优先费，单位 wei（EIP-1559）。默认：各链静态最低优先费（Manta Pacific 2000 wei，其他及未配置链 100 wei）')
+    .option('--fee <fee>', '自定义上传交易每单位 gas 最高费用，单位 wei（EIP-1559）。默认：节点 base fee × 1.2 + 优先费')
+    .option('--priorityFee <priorityFee>', '自定义上传交易每单位 gas 最高优先费，单位 wei（EIP-1559）。默认：各链静态最低优先费（Manta Pacific 2000 wei，其他及未配置链 125 wei）')
     .option('--gasPrice <gasPrice>', '自定义 gas 价格，单位 wei（适用于无 EIP-1559 的 legacy 链，如 BNB Chain）')
+    .option('--gasIncrease <gasIncrease>', 'base fee 倍数，百分比整数（120 表示 1.2 倍）。默认：120，取值需不小于 100')
     .option('-s, --size [size]', `每个 calldata 分块的数据大小，单位 KB（仅 calldata 上传）。默认：${DEFAULT_MAX_CHUNK_SIZE_KB}`)
     .option('--maxChunks [maxChunks]', `单次请求最大分块数。默认：${MAX_CHUNKS}`)
-    .action(function () {
+    .action(async function () {
         const opts = {...program.opts(), ...this.opts()};
-        upload(opts.privateKey, opts.address, opts.file, opts.rpc, opts.chainId, opts.fee, opts.priorityFee, opts.gasPrice, opts.threadPoolSize, opts.estimate, opts.size, opts.maxChunks);
+        return await upload(opts.privateKey, opts.address, opts.file, opts.rpc, opts.chainId, opts.fee, opts.priorityFee, opts.gasPrice, opts.gasIncrease, opts.threadPoolSize, opts.estimate, opts.size, opts.maxChunks);
     });
 
 // 子命令的 Usage/Options/Commands 标题同样需要中文化。
 localizeHelp(program);
 program.commands.forEach(localizeHelp);
 
-program.parse(process.argv);
+program.parseAsync(process.argv).catch((e) => {
+    // Any rejection that escapes an action must not surface as a raw stack trace.
+    const { Logger } = require('./src/utils');
+    Logger.error(e?.message || String(e));
+    process.exitCode = 1;
+});

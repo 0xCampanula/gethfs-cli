@@ -27,8 +27,11 @@ async function getChainIdByRpc(rpc) {
     if (!rpc) {
         return;
     }
-    const provider = new ethers.JsonRpcProvider(rpc);
+    let provider;
     try {
+        // Constructing the provider validates the URL and can throw synchronously
+        // (e.g. a malformed value), so it must stay inside the try block.
+        provider = new ethers.JsonRpcProvider(rpc);
         const network = await provider.getNetwork();
         return Number(network.chainId);
     } catch (e) {
@@ -38,7 +41,7 @@ async function getChainIdByRpc(rpc) {
         return;
     } finally {
         // The provider is throwaway: release it so a dead node cannot keep the CLI alive.
-        provider.destroy();
+        if (provider) provider.destroy();
     }
 }
 
@@ -46,6 +49,22 @@ async function getChainIdByRpc(rpc) {
 async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) {
     // get web handler address, domain is address, xxx.ens, xxx.w3q
 
+    if (typeof chainId === 'boolean') {
+        Logger.error("chainId 无效：--chainId 缺少取值，请提供数字形式的 chainId。");
+        return;
+    }
+    // `--rpc` is declared with an optional value, so Commander passes `true` when
+    // the flag is used without an address.
+    if (typeof rpc === 'boolean') {
+        Logger.error("rpc 无效：--rpc 缺少取值，请提供节点地址。");
+        return;
+    }
+    // `--address` is declared with an optional value too: `true` would reach
+    // `domain.split(':')` below and throw a TypeError instead of a clear error.
+    if (typeof domain === 'boolean') {
+        Logger.error("地址无效：--address 缺少取值，请提供 0x 合约地址或 ENS 域名。");
+        return;
+    }
     // Whether the network was explicitly chosen by the user, or falls back to defaults.
     const isChainIdProvided = chainId !== undefined && chainId !== null && chainId !== '';
     const isRpcProvided = rpc !== undefined && rpc !== null && rpc !== '';
@@ -65,12 +84,28 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
         address = domain;
     }
 
+    // Validate the format before touching the network: a malformed --chainId
+    // must be reported as such even when the RPC is unreachable.
+    if (chainId !== undefined && chainId !== null && chainId !== '') {
+        chainId = Number(chainId);
+        if (!Number.isInteger(chainId) || chainId <= 0) {
+            Logger.error("chainId 无效，仅支持数字形式的 chainId。");
+            return;
+        }
+    }
+
     // get rpc chain id
     const rpcChainId = await getChainIdByRpc(rpc);
 
+    // An explicitly provided RPC that does not answer must abort the command:
+    // continuing would hand the dead endpoint to the SDK, where ethers retries
+    // network detection forever and the process hangs instead of failing.
+    if (isRpcProvided && rpcChainId === undefined) {
+        return;
+    }
+
     // get chain id
     if (chainId) {
-        chainId = Number(chainId);
         if (snChainId && chainId !== snChainId) {
             Logger.error(`冲突：传入的 chainId（${chainId}）与短链名对应的 chainId（${snChainId}）不一致。`);
             return;
@@ -183,7 +218,14 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
 
 function recursiveFiles(dir, basePath) {
     let filePools = [];
-    const fileStat = fs.statSync(dir);
+    // lstat (not stat) at the top level too: a path passed directly with -f
+    // can itself be a symlink, and following it would upload (and pay for) the
+    // target while every symlink nested inside a directory is already skipped.
+    const fileStat = fs.lstatSync(dir);
+    if (fileStat.isSymbolicLink()) {
+        Logger.warning(`已跳过符号链接：${dir}`);
+        return filePools;
+    }
     if (fileStat.isFile()) {
         filePools.push({path: dir, name: path.basename(dir), size: fileStat.size});
         return filePools;
@@ -192,12 +234,18 @@ function recursiveFiles(dir, basePath) {
     const files = fs.readdirSync(dir);
     for (let file of files) {
         const filePath = path.join(dir, file);
-        const fileStat = fs.statSync(filePath);
-        if (fileStat.isDirectory()) {
+        // Do not follow symlinks/junctions: a cyclic link would recurse forever,
+        // and a link to the same file would be uploaded (and paid for) twice.
+        const entryStat = fs.lstatSync(filePath);
+        if (entryStat.isSymbolicLink()) {
+            Logger.warning(`已跳过符号链接：${filePath}`);
+            continue;
+        }
+        if (entryStat.isDirectory()) {
             const pools = recursiveFiles(filePath, `${basePath}${file}/`);
             filePools = filePools.concat(pools);
         } else {
-            filePools.push({path: filePath, name: `${basePath}${file}`, size: fileStat.size});
+            filePools.push({path: filePath, name: `${basePath}${file}`, size: entryStat.size});
         }
     }
     return filePools;
@@ -228,6 +276,38 @@ function formatDuration(seconds) {
     }
     return parts.join(' ');
 }
+
+// FlatDirectory only lets the contract owner write. Checking ownership up front
+// turns a cryptic `execution reverted` during gas estimation into an actionable
+// message. Contracts without owner() are simply skipped.
+const checkUploadPermission = async (rpc, address, privateKey) => {
+    const provider = new ethers.JsonRpcProvider(rpc);
+    try {
+        const wallet = new ethers.Wallet(privateKey.startsWith('0x') ? privateKey : '0x' + privateKey);
+        const contract = new ethers.Contract(address, ['function owner() view returns (address)'], provider);
+        const owner = await contract.owner();
+        if (owner.toLowerCase() !== wallet.address.toLowerCase()) {
+            Logger.error(`当前私钥地址 ${wallet.address} 不是该合约的 owner（owner 为 ${owner}）。`);
+            Logger.error('FlatDirectory 只允许 owner 写入，gas 估算和上传都会因此回滚；请改用部署该合约时的私钥。');
+            return false;
+        }
+        return true;
+    } catch (e) {
+        // owner() missing or RPC hiccup: do not block the upload on the pre-check.
+        return true;
+    } finally {
+        provider.destroy();
+    }
+};
+
+// Map well-known custom revert selectors to a readable explanation.
+const explainRevert = (e) => {
+    const text = `${e?.message ?? ''} ${e?.data ?? ''} ${e?.cause?.data ?? ''} ${e?.error?.data ?? ''}`;
+    if (text.includes('0x118cdaa7')) {
+        return '回滚原因为 OwnableUnauthorizedAccount：当前私钥不是合约 owner，请使用部署合约时的私钥。';
+    }
+    return null;
+};
 
 const createSDK = async (rpc, privateKey, address, ethStorageRpc) => {
     try {
@@ -263,5 +343,7 @@ module.exports = {
     getWebHandler,
     recursiveFiles,
     formatDuration,
+    checkUploadPermission,
+    explainRevert,
     createSDK
 }

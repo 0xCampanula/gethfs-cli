@@ -7,43 +7,44 @@ const QUARKCHAIN_L2_MAINNET_CHAIN_ID = 100011;
 // Short names follow chainlist.wtf (chainid.network data). Entries whose
 // chainlist short name contains uppercase letters are lowercased here so the
 // mapping stays case-insensitive in practice: Fuji -> fuji,
-// PentagonChain -> pentagonchain.
+// PentagonChain -> pentagonchain. Entries are kept in ascending chain ID order;
+// the chainlist command relies on this declaration order directly.
 const NETWORK_MAPPING = {
     eth: ETHEREUM_CHAIN_ID,               // Ethereum Mainnet
-    sep: SEPOLIA_CHAIN_ID,                // Ethereum Sepolia
     oeth: 10,                             // OP Mainnet
-    arb1: 42161,                          // Arbitrum One
     bnb: 56,                              // BNB Smart Chain Mainnet
     bnbt: 97,                             // BNB Smart Chain Testnet
-    avax: 43114,                          // Avalanche C-Chain
-    fuji: 43113,                          // Avalanche Fuji Testnet
-    'qkc-l2': QUARKCHAIN_L2_MAINNET_CHAIN_ID, // QuarkChain L2 Mainnet
-    pol: 137,                             // Polygon Mainnet
-    base: 8453,                           // Base
     gno: 100,                             // Gnosis
+    pol: 137,                             // Polygon Mainnet
     manta: 169,                           // Manta Pacific Mainnet
+    lens: 232,                            // Lens
+    zksync: 324,                          // zkSync Mainnet
+    appchain: 466,                        // AppChain
+    wc: 480,                              // World Chain
+    river: 550,                           // River
+    cfx: 1030,                            // Conflux eSpace
+    'metis-andromeda': 1088,              // Metis Andromeda Mainnet
+    playblock: 1829,                      // PlayBlock
+    soneium: 1868,                        // Soneium
+    wch: 1875,                            // Whitechain
+    lightlink_phoenix: 1890,              // Lightlink Phoenix Mainnet
+    ron: 2020,                            // Ronin Mainnet
+    pentagonchain: 3344,                  // Pentagon Chain
     megaeth: 4326,                        // MegaETH Mainnet
     mantle: 5000,                         // Mantle
-    linea: 59144,                         // Linea
-    zksync: 324,                          // zkSync Mainnet
-    adi: 36900,                           // ADI Chain
-    'tko-mainnet': 167000,                // Taiko
-    facet: 1027303,                       // Facet
-    lens: 232,                            // Lens
-    wch: 1875,                            // Whitechain
-    wc: 480,                              // World Chain
-    ron: 2020,                            // Ronin Mainnet
-    'metis-andromeda': 1088,              // Metis Andromeda Mainnet
-    soneium: 1868,                        // Soneium
-    pentagonchain: 3344,                  // Pentagon Chain
-    lightlink_phoenix: 1890,              // Lightlink Phoenix Mainnet
-    pepuv2: 97741,                        // Pepe Unchained V2
-    xai: 660279,                          // Xai Mainnet
-    appchain: 466,                        // AppChain
-    river: 550,                           // River
+    base: 8453,                           // Base
     funki: 33979,                         // Funki
-    cfx: 1030,                            // Conflux eSpace
-    playblock: 1829,                      // PlayBlock
+    adi: 36900,                           // ADI Chain
+    arb1: 42161,                          // Arbitrum One
+    fuji: 43113,                          // Avalanche Fuji Testnet
+    avax: 43114,                          // Avalanche C-Chain
+    linea: 59144,                         // Linea
+    pepuv2: 97741,                        // Pepe Unchained V2
+    'qkc-l2': QUARKCHAIN_L2_MAINNET_CHAIN_ID, // QuarkChain L2 Mainnet
+    'tko-mainnet': 167000,                // Taiko
+    xai: 660279,                          // Xai Mainnet
+    facet: 1027303,                       // Facet
+    sep: SEPOLIA_CHAIN_ID,                // Ethereum Sepolia
 }
 
 // Display names for the `chainlist` command, keyed by chain id.
@@ -159,7 +160,7 @@ const BLOCK_TIME_SECONDS = {
     97741: 1,       // Pepe Unchained V2
     660279: 0.3,    // Xai
     466: 0.1,       // AppChain
-    550: 0.25,      // Towns
+    550: 0.25,      // River
     33979: 2,       // Funki
     1030: 0.5,      // Conflux eSpace
     1829: 0.5,      // PlayBlock

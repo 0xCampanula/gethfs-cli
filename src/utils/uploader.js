@@ -1,4 +1,5 @@
-const { from, mergeMap, concatMap, map, scan, filter } = require('rxjs');
+const { from, mergeMap, concatMap } = require('rxjs');
+const fs = require('fs');
 const {
     MAX_CHUNKS,
     DEFAULT_MAX_CHUNK_SIZE_KB,
@@ -9,6 +10,10 @@ const {NodeFile} = require("gethstorage-sdk/file");
 const { recursiveFiles, createSDK } = require('./utils');
 const { Logger } = require('./log');
 
+// The "skipped empty files" warning is emitted from #nonEmptyFiles, which both
+// estimateCost() and upload() call for the same path. Guard it process-wide so
+// a single run (e.g. `gethfs -e ...`) prints it only once.
+let emptyFilesWarningShown = false;
 
 class UploadError extends Error {
     constructor(message, value) {
@@ -21,6 +26,7 @@ class UploadError extends Error {
 class Uploader {
     #flatDirectory;
     #chunkSizeKB;
+    #chunkDataSize;
     #maxChunkCount;
 
     static async create(pk, rpc, contractAddress, chunkSizeKB, maxChunkCount) {
@@ -34,6 +40,7 @@ class Uploader {
 
     async #init(pk, rpc, contractAddress, chunkSizeKB, maxChunkCount) {
         this.#chunkSizeKB = chunkSizeKB || DEFAULT_MAX_CHUNK_SIZE_KB;
+        this.#chunkDataSize = toChunkSizeBytes(this.#chunkSizeKB);
         this.#maxChunkCount = maxChunkCount || MAX_CHUNKS;
         this.#flatDirectory = await createSDK(rpc, pk, contractAddress);
         if (!this.#flatDirectory) {
@@ -53,29 +60,50 @@ class Uploader {
 
     #getFileChunkCount(fileSize) {
         // Keep the chunking rule consistent with the SDK
-        const chunkDataSize = toChunkSizeBytes(this.#chunkSizeKB);
-        if (fileSize > chunkDataSize) {
+        if (fileSize > this.#chunkDataSize) {
             // Data needs to be sliced if the file is larger than the chunk data size
-            return Math.ceil(fileSize / chunkDataSize);
+            return Math.ceil(fileSize / this.#chunkDataSize);
         }
         return 1;
     }
 
-    #groupFiles(files) {
-        return from(files).pipe(
-            scan((acc, file) => {
-                const newFiles = [...acc.files, file];
-                const totalChunks = acc.totalChunks + this.#getFileChunkCount(file.size);
-                const totalFileCount = acc.totalFileCount + 1;
+    *#groupFiles(files) {
+        let batch = [];
+        let totalChunks = 0;
+        for (const file of files) {
+            batch.push(file);
+            totalChunks += this.#getFileChunkCount(file.size);
+            if (totalChunks >= this.#maxChunkCount) {
+                yield batch;
+                batch = [];
+                totalChunks = 0;
+            }
+        }
+        if (batch.length > 0) {
+            yield batch;
+        }
+    }
 
-                if (totalChunks >= this.#maxChunkCount || totalFileCount === files.length) {
-                    return { files: [], totalChunks: 0, totalFileCount, batch: newFiles };
-                }
-                return { files: newFiles, totalChunks, totalFileCount, batch: [] };
-            }, { files: [], totalChunks: 0, totalFileCount: 0, batch: [] }),
-            filter(acc => acc.batch.length > 0), // Intercept unpacked data
-            map(acc => acc.batch)
-        );
+    // Empty files carry no chunks: the SDK rejects them, and counting them as
+    // failures would fail an entire directory over a stray .gitkeep.
+    #nonEmptyFiles(path) {
+        const all = recursiveFiles(path, '');
+        // A single 0-byte file is not an empty directory: keep the wording exact.
+        const isSingleFile = fs.statSync(path).isFile();
+        if (all.length === 0) {
+            throw new Error(`目录中没有可上传的文件：${path}`);
+        }
+        const files = all.filter(file => file.size > 0);
+        if (files.length === 0) {
+            throw new Error(isSingleFile
+                ? `文件为空，没有可上传的内容：${path}`
+                : `目录中没有可上传的非空文件：${path}`);
+        }
+        if (files.length !== all.length && !emptyFilesWarningShown) {
+            emptyFilesWarningShown = true;
+            Logger.warning(`已跳过 ${all.length - files.length} 个空文件。`);
+        }
+        return files;
     }
 
     // estimate cost
@@ -83,10 +111,13 @@ class Uploader {
         let totalFileCount = 0;
         let totalStorageCost = 0n;
         let totalGasCost = 0n;
-        // Execution
-        const files = recursiveFiles(path, '');
+        // Cost and time estimates share this single directory scan.
+        const files = this.#nonEmptyFiles(path);
+        const transactionCount = files.reduce((count, file) => {
+            return count + this.#getFileChunkCount(file.size);
+        }, 0);
         return new Promise((resolve, reject) => {
-            this.#groupFiles(files) // Pack files into n groups
+            from(this.#groupFiles(files)) // Pack files into n groups
                 .pipe(
                     mergeMap(fileBatch => this.#fetchFileDataBatch(fileBatch), threadPoolSize),
                     mergeMap(files => from(files)), // Split a group of files into a single emission
@@ -105,19 +136,11 @@ class Uploader {
                             totalFileCount,
                             totalStorageCost,
                             totalGasCost,
+                            transactionCount,
                         });
                     }
                 });
         });
-    }
-
-    estimateUploadTime(path, blockTimeSeconds) {
-        const chunkDataSize = toChunkSizeBytes(this.#chunkSizeKB);
-        const files = recursiveFiles(path, '');
-        const transactionCount = files.reduce((count, file) => {
-            return count + Math.floor(file.size / chunkDataSize) + 1;
-        }, 0);
-        return transactionCount * blockTimeSeconds;
     }
 
     async #estimate(fileInfo, gasFee) {
@@ -131,6 +154,7 @@ class Uploader {
                 maxFeePerGas: gasFee.maxFeePerGas,
                 maxPriorityFeePerGas: gasFee.maxPriorityFeePerGas,
                 gasPrice: gasFee.gasPrice,
+                gasIncrease: gasFee.gasIncrease,
                 maxChunkSize: this.#chunkSizeKB,
                 maxChunks: this.#maxChunkCount
             });
@@ -144,9 +168,9 @@ class Uploader {
     async upload(path, gasFee, batchFetchLimit) {
         const results = [];
         // Execution
-        const files = recursiveFiles(path, '');
+        const files = this.#nonEmptyFiles(path);
         return new Promise((resolve, reject) => {
-            this.#groupFiles(files)
+            from(this.#groupFiles(files))
                 .pipe(
                     mergeMap(fileBatch => this.#fetchFileDataBatch(fileBatch), batchFetchLimit),
                     mergeMap(files => from(files)),
@@ -157,7 +181,20 @@ class Uploader {
                 .subscribe({
                     next: (info) => { results.push(info); },
                     error: (error) => { reject(error); },
-                    complete: () => { resolve(results); }
+                    complete: () => {
+                        // The SDK reports failures through onFail only and never rejects,
+                        // so a failed file must surface as an UploadError here; otherwise
+                        // the caller's error handling is unreachable.
+                        const failed = results.find(info => info.uploadError !== undefined);
+                        if (failed) {
+                            const error = new UploadError(failed.uploadError, failed.fileName);
+                            error.results = results;
+                            error.reported = true;
+                            reject(error);
+                            return;
+                        }
+                        resolve(results);
+                    }
                 });
         });
     }
@@ -170,6 +207,7 @@ class Uploader {
         let totalUploadCount = 0;
         let totalUploadSize = 0;
         let totalCost = 0n;
+        let uploadError;
 
         const callback = {
             onProgress: (progress, count, isChange) => {
@@ -186,8 +224,10 @@ class Uploader {
                 totalChunkCount = count;
             },
             onFail: (e) => {
+                if (uploadError === undefined) uploadError = e.message;
                 const length = e.message.length;
-                console.log(`${length > 500 ? (e.message.substring(0, 245) + " ... " + e.message.substring(length - 245, length)) : e.message}`, name);
+                const detail = length > 500 ? (e.message.substring(0, 245) + " ... " + e.message.substring(length - 245, length)) : e.message;
+                Logger.error(`FlatDirectory：${name} 上传出错：${detail}`);
             },
             onFinish: (chunks, size, cost) => {
                 totalUploadCount = chunks;
@@ -209,6 +249,7 @@ class Uploader {
                 maxFeePerGas: gasFee.maxFeePerGas,
                 maxPriorityFeePerGas: gasFee.maxPriorityFeePerGas,
                 gasPrice: gasFee.gasPrice,
+                gasIncrease: gasFee.gasIncrease,
                 maxChunkSize: this.#chunkSizeKB,
                 maxChunks: this.#maxChunkCount,
                 callback: callback
@@ -223,6 +264,7 @@ class Uploader {
             totalUploadCount: totalUploadCount,
             totalUploadSize: totalUploadSize / 1024,
             totalCost: totalCost,
+            uploadError: uploadError,
         };
     }
 }

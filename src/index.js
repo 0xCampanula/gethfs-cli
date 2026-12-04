@@ -2,7 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const ora = require("ora");
 const readline = require('readline');
-const { FlatDirectory, MAX_CHUNKS, DEFAULT_MAX_CHUNK_SIZE_KB, FlatDirectoryAbi, utils } = require("gethstorage-sdk");
+const { FlatDirectory, MAX_CHUNKS, DEFAULT_MAX_CHUNK_SIZE_KB, CONTRACT_MAX_CHUNK_SIZE, CALLDATA_CHUNK_OVERHEAD,
+  LEGACY_GAS_CHAIN_IDS, FlatDirectoryAbi, utils } = require("gethstorage-sdk");
 const { ethers } = require("ethers");
 const {
   NETWORK_MAPPING,
@@ -24,7 +25,9 @@ const {
   formatDuration,
   Uploader,
   Logger,
-  createSDK
+  createSDK,
+  checkUploadPermission,
+  explainRevert
 } = require('./utils');
 
 const color = require('colors-cli/safe');
@@ -37,12 +40,12 @@ const padEndByWidth = (text, width) => text + ' '.repeat(Math.max(0, width - dis
 const padStartByWidth = (text, width) => ' '.repeat(Math.max(0, width - displayWidth(text))) + text;
 
 const chainlist = () => {
+  // NETWORK_MAPPING is declared in ascending chain ID order.
   const rows = Object.keys(NETWORK_MAPPING)
     .map((shortName) => {
       const chainId = NETWORK_MAPPING[shortName];
       return { name: CHAIN_NAMES[chainId] || 'Unknown', shortName, chainId };
-    })
-    .sort((a, b) => a.chainId - b.chainId);
+    });
 
   const headers = ['区块链名称', '短链名', '链 ID'];
   const nameWidth = Math.max(displayWidth(headers[0]), ...rows.map((row) => displayWidth(row.name)));
@@ -77,23 +80,100 @@ const parseWei = (name, value) => {
   return wei;
 };
 
+// Base-fee multiplier as a percentage (120 = 1.2x). A value below 100 would
+// set maxFeePerGas under the current base fee, guaranteeing rejection.
+const parseGasIncrease = (value) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const percent = Number(value);
+  if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(percent) || percent < 100) {
+    Logger.error("参数 --gasIncrease 无效，请提供不小于 100 的整数（120 表示 base fee 的 1.2 倍）。");
+    return null;
+  }
+  return percent;
+};
+
+// `--estimate` is an optional-value option: Commander passes `true` for `-e`
+// and a string otherwise, so `--estimate false` must not count as enabled.
+const parseEstimate = (value) => {
+  if (value === undefined || value === null || value === '') return false;
+  if (value === true || value === 'true' || value === '1') return true;
+  if (value === false || value === 'false' || value === '0') return false;
+  Logger.error("参数 --estimate 无效，请使用 --estimate（开启估算）或 --estimate false（关闭估算）。");
+  return null;
+};
+
+// `-f/--file` is declared with an optional value, so Commander passes `true`
+// when the flag is used without a path; without this guard that boolean would
+// reach fs/path/SDK calls and surface as an internal English error.
+const hasInvalidFileArg = (file) => {
+  if (typeof file !== 'boolean') return false;
+  Logger.error("文件无效：-f/--file 缺少取值，请提供文件路径或名称。");
+  return true;
+};
+
 // Build the SDK gas fee options from CLI values; null means invalid input.
-const resolveGasFeeOptions = (maxFeePerGas, maxPriorityFeePerGas, gasPrice) => {
+const resolveGasFeeOptions = (maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease) => {
   const gasFee = {};
-  const fee = parseWei('maxFeePerGas', maxFeePerGas);
+  const fee = parseWei('--fee', maxFeePerGas);
   if (fee === null) return null;
   if (fee !== undefined) gasFee.maxFeePerGas = fee;
-  const tip = parseWei('maxPriorityFeePerGas', maxPriorityFeePerGas);
+  const tip = parseWei('--priorityFee', maxPriorityFeePerGas);
   if (tip === null) return null;
   if (tip !== undefined) gasFee.maxPriorityFeePerGas = tip;
-  const legacy = parseWei('gasPrice', gasPrice);
+  const legacy = parseWei('--gasPrice', gasPrice);
   if (legacy === null) return null;
   if (legacy !== undefined) gasFee.gasPrice = legacy;
+  const increase = parseGasIncrease(gasIncrease);
+  if (increase === null) return null;
+  if (increase !== undefined) gasFee.gasIncrease = increase;
   if (gasFee.gasPrice !== undefined && (gasFee.maxFeePerGas !== undefined || gasFee.maxPriorityFeePerGas !== undefined)) {
     Logger.error("gas fee 参数冲突：--gasPrice 不能与 --fee/--priorityFee 同时使用。");
     return null;
   }
+  if (gasFee.gasIncrease !== undefined && gasFee.maxFeePerGas !== undefined) {
+    Logger.error("gas fee 参数冲突：--gasIncrease 只用于推导默认最高费用，不能与 --fee 同时使用。");
+    return null;
+  }
   return gasFee;
+};
+
+// Shared chain/RPC resolution for commands that do not accept ENS short names.
+const resolveNetwork = async (chainId, rpc) => {
+  if (typeof chainId === 'boolean') {
+    Logger.error("chainId 无效：--chainId 缺少取值，请提供数字形式的 chainId。");
+    return null;
+  }
+  if (typeof rpc === 'boolean') {
+    Logger.error("rpc 无效：--rpc 缺少取值，请提供节点地址。");
+    return null;
+  }
+
+  if (chainId) {
+    chainId = Number(chainId);
+    if (!Number.isInteger(chainId)) {
+      Logger.error("chainId 无效，仅支持数字形式的 chainId。");
+      return null;
+    }
+    const rpcChainId = await getChainIdByRpc(rpc);
+    // A provided-but-dead RPC must abort (ethers would retry it forever).
+    if (rpc && rpcChainId === undefined) return null;
+    if (rpcChainId && rpcChainId !== chainId) {
+      Logger.error(`chainId 冲突：参数传入 ${chainId}，RPC 返回 ${rpcChainId}。`);
+      return null;
+    }
+  } else if (rpc) {
+    chainId = await getChainIdByRpc(rpc);
+    if (chainId === undefined) return null;
+  } else {
+    chainId = CHAIN_ID_DEFAULT;
+  }
+
+  const providerUrl = rpc || PROVIDER_URLS[chainId];
+  if (!providerUrl) {
+    Logger.error("该网络必须指定 RPC，请传入 --rpc 后重试。");
+    return null;
+  }
+  return { chainId, providerUrl };
 };
 
 // **** external function ****
@@ -103,26 +183,10 @@ const createDirectory = async (key, chainId, rpc) => {
     return;
   }
 
-  // get chain id
-  if (chainId) {
-    chainId = Number(chainId);
-    const rpcChainId = await getChainIdByRpc(rpc);
-    if (rpcChainId && rpcChainId !== chainId) {
-      Logger.error(`chainId 冲突：参数传入 ${chainId}，RPC 返回 ${rpcChainId}。`);
-      return;
-    }
-  } else if (rpc) {
-    chainId = await getChainIdByRpc(rpc);
-  } else {
-    chainId = CHAIN_ID_DEFAULT;
-  }
-
-  // get rpc
-  const providerUrl = rpc || PROVIDER_URLS[chainId];
-  if (!providerUrl) {
-    Logger.error("该网络必须指定 RPC，请传入 --rpc 后重试。");
-    return;
-  }
+  const network = await resolveNetwork(chainId, rpc);
+  if (!network) return;
+  chainId = network.chainId;
+  const providerUrl = network.providerUrl;
 
   Logger.info(`使用的 chainId：${chainId}`);
   Logger.info(`使用的 RPC 地址：${providerUrl}`);
@@ -132,15 +196,20 @@ const createDirectory = async (key, chainId, rpc) => {
     privateKey: key,
   });
   const address = await fd.deploy();
-  if (address) Logger.success("合约部署成功。");
+  if (address) {
+    Logger.success("合约部署成功。");
+  } else {
+    Logger.error("合约部署失败。");
+    process.exitCode = 1;
+  }
 };
 
-const register = async (key, contractAddress, ensDomain, chainId, rpc, maxFeePerGas, maxPriorityFeePerGas, gasPrice) => {
+const register = async (key, contractAddress, ensDomain, chainId, rpc, maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease) => {
   if (!isPrivateKey(key)) {
     Logger.error("私钥无效。");
     return;
   }
-  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasPrice);
+  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease);
   if (gasFee === null) {
     return;
   }
@@ -175,30 +244,10 @@ const register = async (key, contractAddress, ensDomain, chainId, rpc, maxFeePer
     return;
   }
 
-  // get chain id
-  if (chainId) {
-    chainId = Number(chainId);
-    if (!Number.isInteger(chainId)) {
-      Logger.error("chainId 无效，仅支持数字形式的 chainId。");
-      return;
-    }
-    const rpcChainId = await getChainIdByRpc(rpc);
-    if (rpcChainId && rpcChainId !== chainId) {
-      Logger.error(`chainId 冲突：参数传入 ${chainId}，RPC 返回 ${rpcChainId}。`);
-      return;
-    }
-  } else if (rpc) {
-    chainId = await getChainIdByRpc(rpc);
-  } else {
-    chainId = CHAIN_ID_DEFAULT;
-  }
-
-  // get rpc
-  const providerUrl = rpc || PROVIDER_URLS[chainId];
-  if (!providerUrl) {
-    Logger.error("该网络必须指定 RPC，请传入 --rpc 后重试。");
-    return;
-  }
+  const network = await resolveNetwork(chainId, rpc);
+  if (!network) return;
+  chainId = network.chainId;
+  const providerUrl = network.providerUrl;
 
   // ENS is only deployed on Ethereum mainnet and Sepolia in this CLI.
   const registryAddress = NS_ADDRESS[chainId];
@@ -291,6 +340,9 @@ const setDefault = async (key, domain, filename, rpc, chainId) => {
     Logger.error("域名或地址无效。");
     return;
   }
+  if (hasInvalidFileArg(filename)) {
+    return;
+  }
   if (!filename) {
     Logger.error("文件名无效。");
     return;
@@ -304,7 +356,12 @@ const setDefault = async (key, domain, filename, rpc, chainId) => {
   if (!fd) return;
 
   const status = await fd.setDefault(filename);
-  if (status) Logger.success("默认文件设置成功。");
+  if (status) {
+    Logger.success("默认文件设置成功。");
+  } else {
+    Logger.error("默认文件设置失败。");
+    process.exitCode = 1;
+  }
 };
 
 const remove = async (key, domain, fileName, rpc, chainId) => {
@@ -314,6 +371,9 @@ const remove = async (key, domain, fileName, rpc, chainId) => {
   }
   if (!domain) {
     Logger.error("域名或地址无效。");
+    return;
+  }
+  if (hasInvalidFileArg(fileName)) {
     return;
   }
   if (!fileName) {
@@ -330,12 +390,20 @@ const remove = async (key, domain, fileName, rpc, chainId) => {
   if (!fd) return;
 
   const status = await fd.remove(fileName);
-  if (status) Logger.success("文件删除成功。");
+  if (status) {
+    Logger.success("文件删除成功。");
+  } else {
+    Logger.error("文件删除失败。");
+    process.exitCode = 1;
+  }
 }
 
 const download = async (domain, fileName, rpc, chainId) => {
   if (!domain) {
     Logger.error("域名或地址无效。");
+    return;
+  }
+  if (hasInvalidFileArg(fileName)) {
     return;
   }
   if (!fileName) {
@@ -381,57 +449,71 @@ const download = async (domain, fileName, rpc, chainId) => {
     return;
   }
 
-  // appendFileSync is used per chunk; an existing file would be corrupted by appending.
-  if (fs.existsSync(savePath)) fs.unlinkSync(savePath);
+  // Download into a side file: the target is only replaced once every byte is
+  // verified, so a failed download never destroys the existing local file.
+  const partPath = `${savePath}.part`;
+  const removePart = () => {
+    try {
+      fs.unlinkSync(partPath);
+    } catch (e) {
+      // ignore, the partial file may already be gone
+    }
+  };
   fs.mkdirSync(path.dirname(savePath), { recursive: true });
+  removePart();
 
   let downloadedChunks = 0;
   let writtenBytes = 0;
   let downloadFailed = false;
   await fd.download(fileName, {
     onProgress: (progress, count, chunk) => {
-      fs.appendFileSync(savePath, chunk);
+      fs.appendFileSync(partPath, chunk);
       downloadedChunks++;
       writtenBytes += chunk.length;
       Logger.log(`下载进度：${progress} / ${count}`);
     },
     onFail: (e) => {
       downloadFailed = true;
-      fs.unlink(savePath, () => {});
-      Logger.error(`下载失败：${e.message}`);
+      removePart();
+      const message = e?.message || String(e);
+      const length = message.length;
+      Logger.error(`下载失败：${length > 500 ? (message.substring(0, 245) + " ... " + message.substring(length - 245, length)) : message}`);
+      const hint = explainRevert(e);
+      if (hint) Logger.error(hint);
       process.exitCode = 1;
     },
     onFinish: () => {
       if (downloadFailed) return;
       let onDiskBytes = 0;
       try {
-        onDiskBytes = fs.statSync(savePath).size;
+        onDiskBytes = fs.statSync(partPath).size;
       } catch (e) {
         onDiskBytes = 0;
       }
       // The SDK reports completion even for partial writes, so verify what reached disk.
       if (writtenBytes === 0 || downloadedChunks !== chunkCount || onDiskBytes !== writtenBytes) {
-        Logger.error(`下载不完整：预期 ${chunkCount} 个 chunk，实际完成 ${downloadedChunks} 个（已写入 ${writtenBytes} 字节，磁盘上 ${onDiskBytes} 字节）。`);
-        try {
-          fs.unlinkSync(savePath);
-        } catch (e) {
-          // ignore, the partial file may already be gone
-        }
+        Logger.error(`下载不完整：预期 ${chunkCount} 个 chunk，实际完成 ${downloadedChunks} 个（已写入 ${writtenBytes} 字节，磁盘上 ${onDiskBytes} 字节），本地文件未做任何改动。`);
+        removePart();
         process.exitCode = 1;
         return;
       }
+      // renameSync replaces the target atomically on the same filesystem.
+      fs.renameSync(partPath, savePath);
       Logger.success(`下载完成：${savePath}（${writtenBytes} 字节）`);
     }
   });
 }
 
-const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, maxPriorityFeePerGas, gasPrice, threadPoolSize, estimateGas, chunkSize, maxChunkCount) => {
+const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease, threadPoolSize, estimateGas, chunkSize, maxChunkCount) => {
   if (!isPrivateKey(key)) {
     Logger.error("私钥无效。");
     return;
   }
   if (!domain) {
     Logger.error("域名或地址无效。");
+    return;
+  }
+  if (hasInvalidFileArg(path)) {
     return;
   }
   if (!path) {
@@ -442,9 +524,14 @@ const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, 
     Logger.error("文件或目录不存在。");
     return;
   }
+  const estimateEnabled = parseEstimate(estimateGas);
+  if (estimateEnabled === null) {
+    return;
+  }
+  estimateGas = estimateEnabled;
   // Custom gas fees, in wei: EIP-1559 fields for EIP-1559 chains, gasPrice for legacy
   // chains (e.g. BNB Chain). Integers only; unset values fall back to chain defaults.
-  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasPrice);
+  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease);
   if (gasFee === null) {
     return;
   }
@@ -458,19 +545,51 @@ const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, 
     }
     parsedThreadPoolSize = size;
   }
-  chunkSize = chunkSize ? Number(chunkSize) : DEFAULT_MAX_CHUNK_SIZE_KB;
+  // Commander passes `true` for an option declared as `[value]` when the flag
+  // is present without a value; Number(true) would silently become 1.
+  if (typeof chunkSize === 'boolean') {
+    Logger.error("参数 --size 无效：缺少取值，请提供以 KB 为单位的正整数。");
+    return;
+  }
+  if (typeof maxChunkCount === 'boolean') {
+    Logger.error("参数 --maxChunks 无效：缺少取值，请提供正整数。");
+    return;
+  }
+  chunkSize = chunkSize !== undefined && chunkSize !== null && chunkSize !== '' ? Number(chunkSize) : DEFAULT_MAX_CHUNK_SIZE_KB;
   if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
     Logger.error("chunk 大小无效，请提供以 KB 为单位的正整数。");
     return;
   }
-  maxChunkCount = maxChunkCount ? Number(maxChunkCount) : MAX_CHUNKS;
+  // writeChunkByCalldata reverts above the on-chain max payload.
+  if (chunkSize * 1024 - CALLDATA_CHUNK_OVERHEAD > CONTRACT_MAX_CHUNK_SIZE) {
+    const maxKB = Math.floor((CONTRACT_MAX_CHUNK_SIZE + CALLDATA_CHUNK_OVERHEAD) / 1024);
+    Logger.error(`chunk 大小无效：最大支持 ${maxKB} KB。`);
+    return;
+  }
+  maxChunkCount = maxChunkCount !== undefined && maxChunkCount !== null && maxChunkCount !== '' ? Number(maxChunkCount) : MAX_CHUNKS;
   if (!Number.isInteger(maxChunkCount) || maxChunkCount <= 0) {
     Logger.error("最大 chunk 数无效，请提供正整数。");
     return;
   }
+  // The SDK silently caps the value; report the limit so the printed value is the real one.
+  if (maxChunkCount > MAX_CHUNKS) {
+    Logger.warning(`--maxChunks ${maxChunkCount} 超过上限，实际按 ${MAX_CHUNKS} 处理。`);
+    maxChunkCount = MAX_CHUNKS;
+  }
 
   const handler = await getHandler(domain, rpc, chainId, false);
   if (!handler) return;
+
+  // Legacy chains price with a single gasPrice; a tip has no effect there.
+  if (LEGACY_GAS_CHAIN_IDS.has(handler.chainId) && gasFee.maxPriorityFeePerGas !== undefined) {
+    Logger.warning("当前链为 legacy 计费，--priorityFee 不生效；如需提高价格请使用 --gasPrice 或 --gasIncrease。");
+  }
+  // EIP-1559 chains ignore gasPrice in the SDK: drop it so it is neither used
+  // nor reported as an effective value.
+  if (!LEGACY_GAS_CHAIN_IDS.has(handler.chainId) && gasFee.gasPrice !== undefined) {
+    Logger.warning("当前链为 EIP-1559 计费，--gasPrice 不生效，请使用 --fee/--priorityFee。");
+    delete gasFee.gasPrice;
+  }
 
   // Batch processing limit (chunk transactions are always sent strictly one at a time)
   let batchFetchLimit;
@@ -487,24 +606,36 @@ const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, 
   if (gasFee.maxFeePerGas !== undefined) Logger.info(`每单位 gas 最高费用：${gasFee.maxFeePerGas} wei`);
   if (gasFee.maxPriorityFeePerGas !== undefined) Logger.info(`每单位 gas 最高优先费：${gasFee.maxPriorityFeePerGas} wei`);
   if (gasFee.gasPrice !== undefined) Logger.info(`gas 价格：${gasFee.gasPrice} wei`);
+  if (gasFee.gasIncrease !== undefined) Logger.info(`base fee 倍数：${gasFee.gasIncrease / 100} 倍`);
   Logger.log('');
 
   // query total cost
   const uploader = await Uploader.create(key, handler.providerUrl, handler.address, chunkSize, maxChunkCount);
   if (!uploader) {
-    process.exit(1);
+    process.exitCode = 1;
+    return;
+  }
+
+  // FlatDirectory writes are owner-only; fail fast with a readable reason
+  // instead of an opaque estimateGas revert.
+  if (!(await checkUploadPermission(handler.providerUrl, handler.address, key))) {
+    process.exitCode = 1;
+    return;
   }
 
   if (estimateGas) {
     // get cost
-    await estimateCost(uploader, path, gasFee, batchFetchLimit, BLOCK_TIME_SECONDS[handler.chainId]);
+    const estimated = await estimateCost(uploader, path, gasFee, batchFetchLimit, BLOCK_TIME_SECONDS[handler.chainId]);
+    if (!estimated) {
+      Logger.error("估算失败，已中止上传（未发送任何交易）。");
+      process.exitCode = 1;
+      return;
+    }
     if (!(await answer("是否继续？"))) return;
   }
 
   // upload
   await upload(uploader, path, gasFee, batchFetchLimit);
-  // Preserve the failure code set by upload() instead of always exiting 0.
-  process.exit(process.exitCode ?? 0);
 }
 // **** external function ****
 
@@ -551,49 +682,73 @@ const estimateCost = async (uploader, path, gasFee, threadPoolSize, blockTimeSec
     Logger.info(`预计 gas 费用：${error(ethers.formatEther(cost.totalGasCost))} ETH`);
     Logger.info(`预计总费用：${error(ethers.formatEther(cost.totalStorageCost + cost.totalGasCost))} ETH`);
     if (blockTimeSeconds !== undefined) {
-      const uploadTimeSeconds = uploader.estimateUploadTime(path, blockTimeSeconds);
+      const uploadTimeSeconds = cost.transactionCount * blockTimeSeconds;
       Logger.info(`预计上传时间：${error(formatDuration(uploadTimeSeconds))}`);
     } else {
       Logger.info('预计上传时间：无法估算（该链未配置区块时间）。');
     }
     Logger.info(`说明：gas 费用按当前区块的 base fee 估算，实际费用会随网络状况波动。`);
     Logger.info(`说明：上传时间按内置的近似区块时间推算，实际耗时受网络状况影响。`);
+    return true;
   } catch (e) {
     Logger.log('');
-    const length = e.message.length;
-    Logger.log(length > 400 ? (e.message.substring(0, 200) + " ... " + e.message.substring(length - 190, length)) : e.message);
+    const message = e?.message || String(e);
+    const length = message.length;
+    Logger.log(length > 400 ? (message.substring(0, 200) + " ... " + message.substring(length - 190, length)) : message);
     Logger.error(e.value ? `gas 估算失败，出错文件：${e.value}` : 'gas 估算失败');
+    const hint = explainRevert(e);
+    if (hint) Logger.error(hint);
+    return false;
   } finally {
     spin.stop();
   }
 }
 
+// Per-file outcome plus the cost summary. Only a fully successful run reports ✅.
+const reportUploadResult = (infoArr) => {
+  let totalCost = 0n, totalChunkCount = 0, totalDataSize = 0;
+  let successCount = 0, failedCount = 0;
+  for (const file of infoArr) {
+    // Gas already burned (and chunks already written) before a failure is still spent:
+    // always count it, so "失败文件已消耗的 gas 也计入其中" holds.
+    totalCost += file.totalCost;
+    totalChunkCount += file.totalUploadCount;
+    totalDataSize += file.totalUploadSize;
+    if (file.currentSuccessIndex < 0 || file.totalChunkCount > file.currentSuccessIndex + 1) {
+      failedCount++;
+    } else {
+      successCount++;
+    }
+  }
+
+  Logger.log('');
+  if (failedCount === 0) {
+    Logger.success(`文件总数：${successCount}`);
+    Logger.success(`已上传 chunk 总数：${totalChunkCount}`);
+    Logger.success(`已上传数据总量：${totalDataSize} KB`);
+    Logger.success(`总费用：${ethers.formatEther(totalCost)} ETH`);
+    return;
+  }
+  // The failing file's error is reported once by the caller; keep this to one summary.
+  Logger.error(`上传结果：成功 ${successCount} 个 / 失败 ${failedCount} 个（共 ${infoArr.length} 个文件）。`);
+  Logger.info(`已花费 chunk 总数：${totalChunkCount}`);
+  Logger.info(`已上传数据总量：${totalDataSize} KB`);
+  Logger.info(`已花费：${ethers.formatEther(totalCost)} ETH（失败文件已消耗的 gas 也计入其中）`);
+};
+
 const upload = async (uploader, path, gasFee, batchFetchLimit) => {
   try {
     const infoArr = await uploader.upload(path, gasFee, batchFetchLimit);
     Logger.log('');
-    let totalCost = 0n, totalChunkCount = 0, totalDataSize = 0;
-    for (const file of infoArr) {
-      if (file.currentSuccessIndex >= 0) {
-        totalCost += file.totalCost;
-        totalChunkCount += file.totalUploadCount;
-        totalDataSize += file.totalUploadSize;
-        if (file.totalChunkCount > file.currentSuccessIndex + 1) {
-          Logger.error(`${file.fileName} 在第 ${file.currentSuccessIndex + 1} 个 chunk 处上传失败`);
-        }
-      } else {
-        Logger.error(`${file.fileName} 上传失败。`);
-      }
-    }
-
-    Logger.log('');
-    Logger.success(`文件总数：${infoArr.length}`);
-    Logger.success(`已上传 chunk 总数：${totalChunkCount}`);
-    Logger.success(`已上传数据总量：${totalDataSize} KB`);
-    Logger.success(`总费用：${ethers.formatEther(totalCost)} ETH`);
+    reportUploadResult(infoArr);
   } catch (e) {
     // Report the failure to the shell instead of exiting 0.
     process.exitCode = 1;
+    // Files that ran before the failure still burned gas; show what was spent.
+    if (Array.isArray(e?.results) && e.results.length > 0) {
+      Logger.log('');
+      reportUploadResult(e.results);
+    }
     // stableRetry wraps the original error, so inspect the whole cause chain.
     const errText = `${e?.code ?? ''} ${e?.cause?.code ?? ''} ${e?.message ?? ''} ${e?.cause?.message ?? ''} ${e?.error?.message ?? ''}`;
     if (errText.includes("REPLACEMENT_UNDERPRICED") || /replacement fee too low|replacement transaction underpriced/i.test(errText)) {
@@ -608,9 +763,15 @@ const upload = async (uploader, path, gasFee, batchFetchLimit) => {
         { color: 'error', text: " 的取值后重新执行命令（替换交易的竞价需比队列中的交易高出约 10% 以上）。\n" }
       ]);
     } else {
-      const length = e.message.length;
-      Logger.error(length > 500 ? (e.message.substring(0, 245) + " ... " + e.message.substring(length - 245, length)) : e.message);
-      if (e.value) Logger.error(`出错文件：${e.value}`);
+      const message = e?.message || String(e);
+      const length = message.length;
+      const detail = length > 500 ? (message.substring(0, 245) + " ... " + message.substring(length - 245, length)) : message;
+      // The uploader already printed this error (with the file name) through its onFail callback.
+      if (!e?.reported) {
+        Logger.error(e?.value ? `${e.value}：${detail}` : detail);
+      }
+      const hint = explainRevert(e);
+      if (hint) Logger.error(hint);
       Logger.error(`执行失败，请根据上面的错误信息调整后重试。`);
     }
   }
