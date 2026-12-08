@@ -160,6 +160,9 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
     } catch (e) {
         Logger.error(`无法解析域名 ${domain}。`);
         return;
+    } finally {
+        // The provider is throwaway: release it so a dead node cannot keep the CLI alive.
+        provider.destroy();
     }
 
     // address
@@ -171,7 +174,7 @@ async function getWebHandler(domain, rpc, chainId, defaultChainId, isBr = true) 
         return { providerUrl, chainId, address: webHandler };
     }
 
-    //  short name, eg: qkc:0x111.1111
+    //  short name, eg: eth:0x111.1111
     const short = webHandler.split(":");
     let shortAdd, shortName;
     if (short.length > 1) {

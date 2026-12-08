@@ -14,9 +14,7 @@ const {
   NSAbi,
   ResolverAbi,
   ETHEREUM_CHAIN_ID,
-  QUARKCHAIN_L2_MAINNET_CHAIN_ID,
-  DEFAULT_THREAD_POOL_SIZE_LOW,
-  DEFAULT_THREAD_POOL_SIZE_HIGH
+  DEFAULT_THREAD_POOL_SIZE_LOW
 } = require('./params');
 const {
   isPrivateKey,
@@ -63,8 +61,10 @@ const chainlist = () => {
 
 const CHAIN_ID_DEFAULT = ETHEREUM_CHAIN_ID;
 
-// Custom gas fees, in wei: EIP-1559 fields for EIP-1559 chains, gasPrice for legacy
-// chains (e.g. BNB Chain). Integers only; unset values fall back to chain defaults.
+// Custom gas fees, in wei. EIP-1559 chains use maxFeePerGas/maxPriorityFeePerGas;
+// on legacy chains (no base fee, e.g. BNB Chain) the SDK pays maxFeePerGas as the
+// gas price, so a separate gas-price flag is not needed.
+// Integers only; unset values fall back to chain defaults.
 // Returns undefined when the value is not set, null when it is invalid.
 const parseWei = (name, value) => {
   if (value === undefined || value === null || value === '') return undefined;
@@ -112,7 +112,7 @@ const hasInvalidFileArg = (file) => {
 };
 
 // Build the SDK gas fee options from CLI values; null means invalid input.
-const resolveGasFeeOptions = (maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease) => {
+const resolveGasFeeOptions = (maxFeePerGas, maxPriorityFeePerGas, gasIncrease) => {
   const gasFee = {};
   const fee = parseWei('--fee', maxFeePerGas);
   if (fee === null) return null;
@@ -120,16 +120,9 @@ const resolveGasFeeOptions = (maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasI
   const tip = parseWei('--priorityFee', maxPriorityFeePerGas);
   if (tip === null) return null;
   if (tip !== undefined) gasFee.maxPriorityFeePerGas = tip;
-  const legacy = parseWei('--gasPrice', gasPrice);
-  if (legacy === null) return null;
-  if (legacy !== undefined) gasFee.gasPrice = legacy;
   const increase = parseGasIncrease(gasIncrease);
   if (increase === null) return null;
   if (increase !== undefined) gasFee.gasIncrease = increase;
-  if (gasFee.gasPrice !== undefined && (gasFee.maxFeePerGas !== undefined || gasFee.maxPriorityFeePerGas !== undefined)) {
-    Logger.error("gas fee 参数冲突：--gasPrice 不能与 --fee/--priorityFee 同时使用。");
-    return null;
-  }
   if (gasFee.gasIncrease !== undefined && gasFee.maxFeePerGas !== undefined) {
     Logger.error("gas fee 参数冲突：--gasIncrease 只用于推导默认最高费用，不能与 --fee 同时使用。");
     return null;
@@ -204,12 +197,12 @@ const createDirectory = async (key, chainId, rpc) => {
   }
 };
 
-const register = async (key, contractAddress, ensDomain, chainId, rpc, maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease) => {
+const register = async (key, contractAddress, ensDomain, chainId, rpc, maxFeePerGas, maxPriorityFeePerGas, gasIncrease) => {
   if (!isPrivateKey(key)) {
     Logger.error("私钥无效。");
     return;
   }
-  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease);
+  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasIncrease);
   if (gasFee === null) {
     return;
   }
@@ -262,44 +255,49 @@ const register = async (key, contractAddress, ensDomain, chainId, rpc, maxFeePer
   Logger.info(`合约地址：${targetAddress}`);
   Logger.log('');
 
-  const provider = new ethers.JsonRpcProvider(providerUrl);
-
-  // A registration that points to an address without code would silently break resolution.
-  let contractCode;
-  try {
-    contractCode = await provider.getCode(targetAddress);
-  } catch (e) {
-    Logger.error(`无法读取地址 ${targetAddress} 上的合约：${e.shortMessage || e.message}`);
-    return;
-  }
-  if (contractCode === '0x') {
-    Logger.error(`chainId ${chainId} 上的 ${targetAddress} 没有部署合约。`);
-    return;
-  }
-
-  let resolverAddress;
-  try {
-    const nsContract = new ethers.Contract(registryAddress, NSAbi, provider);
-    resolverAddress = await nsContract.resolver(node);
-  } catch (e) {
-    Logger.error(`无法读取 ${domain} 的 ENS resolver：${e.message}`);
-    return;
-  }
-  if (!resolverAddress || resolverAddress === ethers.ZeroAddress) {
-    Logger.error(`ENS 域名 ${domain} 没有 resolver，请确认该域名已注册并已设置 resolver。`);
-    return;
-  }
-
   const wallet = new ethers.Wallet(key);
   const data = new ethers.Interface(ResolverAbi).encodeFunctionData("setText", [node, "contentcontract", targetAddress]);
 
-  // Simulate first: an unauthorized write would revert on-chain and still burn gas.
+  // The provider is only needed for the checks and the simulation below: release
+  // it before the transaction is sent so a dead node cannot keep the CLI alive.
+  const provider = new ethers.JsonRpcProvider(providerUrl);
+  let resolverAddress;
   try {
-    await provider.call({ from: wallet.address, to: resolverAddress, data });
-  } catch (e) {
-    Logger.error(`无法设置 ${domain} 的 contentcontract 记录：${e.shortMessage || e.message}`);
-    Logger.error(`请确认 ${domain} 归属于 ${wallet.address}，且其 resolver 支持 setText。`);
-    return;
+    // A registration that points to an address without code would silently break resolution.
+    let contractCode;
+    try {
+      contractCode = await provider.getCode(targetAddress);
+    } catch (e) {
+      Logger.error(`无法读取地址 ${targetAddress} 上的合约：${e.shortMessage || e.message}`);
+      return;
+    }
+    if (contractCode === '0x') {
+      Logger.error(`chainId ${chainId} 上的 ${targetAddress} 没有部署合约。`);
+      return;
+    }
+
+    try {
+      const nsContract = new ethers.Contract(registryAddress, NSAbi, provider);
+      resolverAddress = await nsContract.resolver(node);
+    } catch (e) {
+      Logger.error(`无法读取 ${domain} 的 ENS resolver：${e.message}`);
+      return;
+    }
+    if (!resolverAddress || resolverAddress === ethers.ZeroAddress) {
+      Logger.error(`ENS 域名 ${domain} 没有 resolver，请确认该域名已注册并已设置 resolver。`);
+      return;
+    }
+
+    // Simulate first: an unauthorized write would revert on-chain and still burn gas.
+    try {
+      await provider.call({ from: wallet.address, to: resolverAddress, data });
+    } catch (e) {
+      Logger.error(`无法设置 ${domain} 的 contentcontract 记录：${e.shortMessage || e.message}`);
+      Logger.error(`请确认 ${domain} 归属于 ${wallet.address}，且其 resolver 支持 setText。`);
+      return;
+    }
+  } finally {
+    provider.destroy();
   }
 
   try {
@@ -504,7 +502,7 @@ const download = async (domain, fileName, rpc, chainId) => {
   });
 }
 
-const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease, threadPoolSize, estimateGas, chunkSize, maxChunkCount) => {
+const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, maxPriorityFeePerGas, gasIncrease, threadPoolSize, estimateGas, chunkSize, maxChunkCount) => {
   if (!isPrivateKey(key)) {
     Logger.error("私钥无效。");
     return;
@@ -529,9 +527,9 @@ const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, 
     return;
   }
   estimateGas = estimateEnabled;
-  // Custom gas fees, in wei: EIP-1559 fields for EIP-1559 chains, gasPrice for legacy
-  // chains (e.g. BNB Chain). Integers only; unset values fall back to chain defaults.
-  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasPrice, gasIncrease);
+  // Custom gas fees, in wei: --fee/--priorityFee for EIP-1559 chains; on legacy
+  // chains the SDK pays --fee as the gas price.
+  const gasFee = resolveGasFeeOptions(maxFeePerGas, maxPriorityFeePerGas, gasIncrease);
   if (gasFee === null) {
     return;
   }
@@ -580,32 +578,21 @@ const estimateAndUpload = async (key, domain, path, rpc, chainId, maxFeePerGas, 
   const handler = await getHandler(domain, rpc, chainId, false);
   if (!handler) return;
 
-  // Legacy chains price with a single gasPrice; a tip has no effect there.
+  // Legacy chains price with a single gas price (the SDK pays --fee as that
+  // price); a tip has no effect there.
   if (LEGACY_GAS_CHAIN_IDS.has(handler.chainId) && gasFee.maxPriorityFeePerGas !== undefined) {
-    Logger.warning("当前链为 legacy 计费，--priorityFee 不生效；如需提高价格请使用 --gasPrice 或 --gasIncrease。");
-  }
-  // EIP-1559 chains ignore gasPrice in the SDK: drop it so it is neither used
-  // nor reported as an effective value.
-  if (!LEGACY_GAS_CHAIN_IDS.has(handler.chainId) && gasFee.gasPrice !== undefined) {
-    Logger.warning("当前链为 EIP-1559 计费，--gasPrice 不生效，请使用 --fee/--priorityFee。");
-    delete gasFee.gasPrice;
+    Logger.warning("当前链为 legacy 计费，--priorityFee 不生效；如需提高价格请使用 --fee 或 --gasIncrease。");
   }
 
   // Batch processing limit (chunk transactions are always sent strictly one at a time)
-  let batchFetchLimit;
-  if (parsedThreadPoolSize !== undefined) {
-    batchFetchLimit = parsedThreadPoolSize;
-  } else if (handler.chainId === QUARKCHAIN_L2_MAINNET_CHAIN_ID) {
-    batchFetchLimit = DEFAULT_THREAD_POOL_SIZE_HIGH;
-  } else {
-    batchFetchLimit = DEFAULT_THREAD_POOL_SIZE_LOW;
-  }
+  const batchFetchLimit = parsedThreadPoolSize !== undefined
+    ? parsedThreadPoolSize
+    : DEFAULT_THREAD_POOL_SIZE_LOW;
   Logger.info(`线程池大小：${batchFetchLimit}`);
   Logger.info(`chunk 大小：${chunkSize} KB`);
   Logger.info(`最大 chunk 数：${maxChunkCount}`);
   if (gasFee.maxFeePerGas !== undefined) Logger.info(`每单位 gas 最高费用：${gasFee.maxFeePerGas} wei`);
   if (gasFee.maxPriorityFeePerGas !== undefined) Logger.info(`每单位 gas 最高优先费：${gasFee.maxPriorityFeePerGas} wei`);
-  if (gasFee.gasPrice !== undefined) Logger.info(`gas 价格：${gasFee.gasPrice} wei`);
   if (gasFee.gasIncrease !== undefined) Logger.info(`base fee 倍数：${gasFee.gasIncrease / 100} 倍`);
   Logger.log('');
 

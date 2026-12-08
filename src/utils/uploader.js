@@ -88,11 +88,18 @@ class Uploader {
     // failures would fail an entire directory over a stray .gitkeep.
     #nonEmptyFiles(path) {
         const all = recursiveFiles(path, '');
-        // A single 0-byte file is not an empty directory: keep the wording exact.
-        const isSingleFile = fs.statSync(path).isFile();
+        // lstat, not stat: recursiveFiles() skips symlinks, so a symlink passed
+        // directly yields an empty pool and must be reported as such rather than
+        // as an empty directory.
+        const entryStat = fs.lstatSync(path);
         if (all.length === 0) {
+            if (entryStat.isSymbolicLink()) {
+                throw new Error(`该路径是符号链接，已跳过，没有可上传的内容：${path}`);
+            }
             throw new Error(`目录中没有可上传的文件：${path}`);
         }
+        // A single 0-byte file is not an empty directory: keep the wording exact.
+        const isSingleFile = entryStat.isFile();
         const files = all.filter(file => file.size > 0);
         if (files.length === 0) {
             throw new Error(isSingleFile
@@ -153,7 +160,6 @@ class Uploader {
                 chunkHashes: chunkHashes,
                 maxFeePerGas: gasFee.maxFeePerGas,
                 maxPriorityFeePerGas: gasFee.maxPriorityFeePerGas,
-                gasPrice: gasFee.gasPrice,
                 gasIncrease: gasFee.gasIncrease,
                 maxChunkSize: this.#chunkSizeKB,
                 maxChunks: this.#maxChunkCount
@@ -248,7 +254,6 @@ class Uploader {
                 chunkHashes: chunkHashes,
                 maxFeePerGas: gasFee.maxFeePerGas,
                 maxPriorityFeePerGas: gasFee.maxPriorityFeePerGas,
-                gasPrice: gasFee.gasPrice,
                 gasIncrease: gasFee.gasIncrease,
                 maxChunkSize: this.#chunkSizeKB,
                 maxChunks: this.#maxChunkCount,

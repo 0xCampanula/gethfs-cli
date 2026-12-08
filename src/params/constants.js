@@ -1,8 +1,6 @@
 // chain id
 const ETHEREUM_CHAIN_ID = 1;
 const SEPOLIA_CHAIN_ID = 11155111;
-// qkc l2
-const QUARKCHAIN_L2_MAINNET_CHAIN_ID = 100011;
 
 // Short names follow chainlist.wtf (chainid.network data). Entries whose
 // chainlist short name contains uppercase letters are lowercased here so the
@@ -40,7 +38,6 @@ const NETWORK_MAPPING = {
     avax: 43114,                          // Avalanche C-Chain
     linea: 59144,                         // Linea
     pepuv2: 97741,                        // Pepe Unchained V2
-    'qkc-l2': QUARKCHAIN_L2_MAINNET_CHAIN_ID, // QuarkChain L2 Mainnet
     'tko-mainnet': 167000,                // Taiko
     xai: 660279,                          // Xai Mainnet
     facet: 1027303,                       // Facet
@@ -79,7 +76,6 @@ const CHAIN_NAMES = {
     5000: 'Mantle',
     59144: 'Linea',
     97741: 'Pepe Unchained V2',
-    100011: 'QuarkChain L2 Mainnet',
     1027303: 'Facet',
     167000: 'Taiko',
     660279: 'Xai Mainnet',
@@ -96,7 +92,6 @@ const PROVIDER_URLS = {
     97: 'https://bsc-testnet.publicnode.com',
     43114: 'https://api.avax.network/ext/bc/C/rpc',
     43113: 'https://api.avax-test.network/ext/bc/C/rpc',
-    [QUARKCHAIN_L2_MAINNET_CHAIN_ID]: 'https://100011.rpc.thirdweb.com',
     137: 'https://polygon-bor-rpc.publicnode.com',
     8453: 'https://base-rpc.publicnode.com',
     100: 'https://rpc.gnosischain.com',
@@ -138,7 +133,6 @@ const BLOCK_TIME_SECONDS = {
     43114: 1.03,    // Avalanche C-Chain
     43113: 1.02,    // Avalanche Fuji
     137: 2,         // Polygon
-    100011: 5.85,   // QuarkChain L2
     100: 4.8,       // Gnosis
     8453: 2,        // Base
     169: 10,        // Manta Pacific
@@ -172,7 +166,6 @@ const NS_ADDRESS = {
 }
 
 const DEFAULT_THREAD_POOL_SIZE_LOW = 6;
-const DEFAULT_THREAD_POOL_SIZE_HIGH = 15;
 
 module.exports = {
     NETWORK_MAPPING,
@@ -182,8 +175,6 @@ module.exports = {
     NS_ADDRESS,
 
     ETHEREUM_CHAIN_ID,
-    QUARKCHAIN_L2_MAINNET_CHAIN_ID,
 
-    DEFAULT_THREAD_POOL_SIZE_LOW,
-    DEFAULT_THREAD_POOL_SIZE_HIGH
+    DEFAULT_THREAD_POOL_SIZE_LOW
 }

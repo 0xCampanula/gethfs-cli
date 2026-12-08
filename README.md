@@ -31,11 +31,10 @@ npx gethfs-cli upload --file <directory|file> --address <address> --privateKey <
 | -f     | --file           | 上传文件路径 / 文件名                                                                                   |
 |        | --chainId        | 链 ID                                                                                                   |
 |        | --rpc            | 节点 RPC 地址                                                                                           |
-|        | --fee            | 自定义上传交易每单位 gas 的最高费用，单位 wei（EIP-1559）。默认：`1.2 × 当前区块 base fee + 优先费`      |
+|        | --fee            | 自定义上传交易每单位 gas 的最高费用，单位 wei。EIP-1559 链作为 `maxFeePerGas`；legacy 链（如 BNB Chain）按 gas 价格支付。默认：`1.2 × 当前区块 base fee + 优先费`      |
 |        | --priorityFee    | 自定义上传交易每单位 gas 的最高优先费，单位 wei（EIP-1559）。默认：各链静态最低优先费（Manta Pacific 为 `2000` wei，其余及未列出的链为 `125` wei） |
 |        | --gasIncrease    | base fee 倍数，百分比整数（`120` 表示 1.2 倍）。默认：`120`，取值需不小于 `100`；不能与 `--fee` 同时使用 |
-|        | --gasPrice       | 无 EIP-1559 的 legacy 链（如 BNB Chain）使用的自定义 gas 价格，单位 wei                                  |
-|        | --threadPoolSize | 估算成本与拉取数据时的并发数（分块交易始终逐笔发送），默认值：<br/>QuarkChain L2：`15`<br/>其他：`6`      |
+|        | --threadPoolSize | 估算成本与拉取数据时的并发数（分块交易始终逐笔发送），默认值：`6`                   |
 | -e     | --estimate       | 估算 gas 成本与上传时间                                                                                 |
 | -s     | --size           | 每个 calldata 分块的数据大小，单位 KB，默认值：`64`                                                     |
 |        | --maxChunks      | 单次请求的最大分块数，默认值：`100`                                                                     |
@@ -103,7 +102,7 @@ gethfs-cli register --privateKey 0x32... --address 0x1825...2388 --domain sub.ab
 使用 `--estimate` 时，会同时估算 gas 成本与上传时间。单个文件的估算时间（秒）为 `ceil(文件大小 / calldata 分块大小) × 区块时间`（文件不大于一个分块时按 1 个交易计）；目录的估算结果为所有文件之和。区块时间为内置网络的硬编码近似值，实际耗时受网络状况影响。<br/>
 如果希望用域名代替 FlatDirectory 地址，需要先用 `register` 把域名指向该 FlatDirectory 地址。详见[这里](https://docs.web3url.io/tutorials-on-ethstorage-early-testnet/bind-domain-names-to-your-flatdirectory)。
 ```
-gethfs-cli upload --file <file|directory> --address <address> --privateKey <private-key> --chainId [chain-id] --rpc [rpc] --fee [max-fee-per-gas-in-wei] --priorityFee [max-priority-fee-per-gas-in-wei] --gasPrice [gas-price-in-wei] --estimate [estimate-gas] --threadPoolSize [thread-pool-size]
+gethfs-cli upload --file <file|directory> --address <address> --privateKey <private-key> --chainId [chain-id] --rpc [rpc] --fee [max-fee-per-gas-in-wei] --priorityFee [max-priority-fee-per-gas-in-wei] --estimate [estimate-gas] --threadPoolSize [thread-pool-size]
 ```
 ##### 示例
 ```
